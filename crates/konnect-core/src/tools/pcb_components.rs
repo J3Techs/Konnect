@@ -3308,7 +3308,9 @@ pub fn tools() -> Vec<ToolDef> {
             "get_board_2d_view",
             "Render the board with kicad-cli and return it as a base64 PNG. Note this is \
              kicad-cli's 3-D board render viewed from the top, not a layer plot -- there is \
-             no layer selection. Use export_svg for layer-aware 2-D output.",
+             no layer selection. Use export_svg for layer-aware 2-D output, and \
+             render_board_3d (pcb_export toolset) for another view, ray-traced quality or a \
+             picture written to a file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -5790,13 +5792,79 @@ async fn handle_get_board_2d_view(
     let width = args["width"].as_u64().unwrap_or(800).clamp(100, 4000) as u32;
     let height = args["height"].as_u64().unwrap_or(600).clamp(100, 4000) as u32;
 
-    let tmp = board_path.with_extension("render.png");
-    super::cli::render_pcb_png(&ctx.config.kicad_cli, &board_path, &tmp, width, height).await?;
-    let bytes = tokio::fs::read(&tmp).await?;
-    let _ = tokio::fs::remove_file(&tmp).await;
+    // The picture is only ever returned inline, so it is rendered in a
+    // temporary directory that goes away with this call. It used to be written
+    // beside the board (`<board>.render.png`), into the user's project.
+    let temporary = tempfile::Builder::new()
+        .prefix("konnect-render-")
+        .tempdir()?;
+    let picture = temporary.path().join("render.png");
+    super::cli::render_pcb_png(&ctx.config.kicad_cli, &board_path, &picture, width, height).await?;
+    let bytes = tokio::fs::read(&picture).await?;
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(CallToolResult::image(b64, "image/png"))
+}
+
+#[cfg(test)]
+mod board_2d_view_tests {
+    use super::*;
+    use crate::mcp::protocol::ToolContent;
+    use crate::tools::cli::test_support;
+
+    /// The plain top view keeps its defaults and its base64 PNG reply, and no
+    /// longer leaves `<board>.render.png` in the project.
+    #[tokio::test]
+    async fn the_plain_top_view_keeps_its_defaults_and_writes_nothing_beside_the_board() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let tools = root.path().join("tools");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let board = project.join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let cli = test_support::output_writing_cli(&tools);
+        let ctx = ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: cli.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+
+        let result = handle_get_board_2d_view(&json!({ "board": board }), &ctx)
+            .await
+            .unwrap();
+
+        assert!(!result.is_error);
+        let [ToolContent::Image { data, mime_type }] = result.content.as_slice() else {
+            panic!("expected exactly the image, got {:?}", result.content);
+        };
+        assert_eq!(mime_type, "image/png");
+        use base64::Engine;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+            test_support::png_header(1200, 800)
+        );
+
+        // Width and height only: the view, quality and lights stay kicad-cli's.
+        let sent = test_support::recorded_args(&tools);
+        let options = sent
+            .split_once(" --width ")
+            .map(|(_, rest)| rest)
+            .expect("a width");
+        assert_eq!(
+            options,
+            format!("800 --height 600 {}", board.to_string_lossy())
+        );
+        let beside_board: Vec<_> = std::fs::read_dir(&project)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(beside_board, ["board.kicad_pcb"]);
+    }
 }
 
 #[cfg(test)]

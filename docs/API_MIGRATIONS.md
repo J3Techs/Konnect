@@ -3,6 +3,75 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `render_board_3d` renders the board from any view, and no render is written beside the board
+
+`get_board_2d_view` passed only `--output`, `--width` and `--height` to
+`kicad-cli pcb render`, so the top view at basic quality, returned as base64,
+was the only 3D picture Konnect could make. `render_board_3d` in the
+`pcb_export` toolset carries the rest of what `kicad-cli pcb render` of KiCad
+10.0.7 offers. Each option names its kicad-cli flag in the schema:
+
+| Option | kicad-cli flag |
+|---|---|
+| `output` | `--output` (`.png`, or `.jpg`/`.jpeg` for JPEG) |
+| `width_px`, `height_px` | `--width`, `--height` |
+| `side` | `--side` (`top`, `bottom`, `left`, `right`, `front`, `back`) |
+| `quality` | `--quality` (`basic`, `high`, `user`, `job_settings`) |
+| `background` | `--background` (`default`, `transparent`, `opaque`) |
+| `preset` | `--preset` |
+| `use_board_stackup_colors` | `--use-board-stackup-colors` |
+| `floor` | `--floor` |
+| `perspective` | `--perspective` |
+| `zoom` | `--zoom` |
+| `pan` | `--pan 'X,Y,Z'` |
+| `pivot_cm` | `--pivot 'X,Y,Z'` |
+| `rotate_degrees` | `--rotate 'X,Y,Z'` |
+| `light_top`, `light_bottom`, `light_side`, `light_camera` | `--light-top`, `--light-bottom`, `--light-side`, `--light-camera` (one number or `[r, g, b]`, each 0-1) |
+| `light_side_elevation_degrees` | `--light-side-elevation` (whole degrees, 0-90) |
+| `define_vars` | `--define-var KEY=VALUE`, once per entry |
+| `variant` | `--variant`, one per call |
+
+An option left out adds nothing to the command line, so kicad-cli's own default
+applies. A value that is present and malformed is refused as
+`invalid_argument` naming the field; it is never dropped.
+
+- With `output`, the picture is rendered into a staging directory beside the
+  destination and published once kicad-cli produced it, so a failed or
+  timed-out render leaves a previous file in place. The reply states `output`,
+  `format`, `width_px` and `height_px` as read back from the file, `bytes`,
+  `elapsed_ms` and `kicad_cli_options` (the arguments between `--output <path>`
+  and the board). The image is not returned unless `inline` is true.
+- Without `output`, the picture is rendered in a temporary directory, returned
+  as image content after the same report, and the directory is removed.
+- A picture returned inline is at most 4000 px on a side, the limit
+  `get_board_2d_view` has always had. One that is only written to `output` may
+  be up to 8192 px. A size outside the limit is refused, not clamped.
+- kicad-cli gets `timeout_seconds` (default 1800, 10 to 14400) instead of the
+  ten minutes other kicad-cli calls get. A render over the limit is stopped and
+  the call fails naming the limit; a kicad-cli failure comes back with what
+  kicad-cli printed. While it runs the call sends `notifications/progress`
+  every ten seconds to a client that sent a `progressToken`.
+
+`get_board_2d_view` keeps its schema, its defaults (800 x 600, clamped to
+100-4000) and its base64 PNG reply. It no longer writes `<board>.render.png`
+beside the board for the duration of the call: the picture is rendered in a
+temporary directory.
+
+Three things kicad-cli itself does, which Konnect does not change:
+
+- It can write a few pixels fewer than asked: 10.0.7 on Windows gave
+  1176 x 784 for 1200 x 800 and 3976 x 2632 for 4000 x 2667. The reply's
+  `width_px` and `height_px` are the file's; `kicad_cli_options` holds what was
+  asked.
+- For a board with no `<name>.kicad_prl` beside it, kicad-cli 10.0.7 creates
+  one. `render_board_3d` lists it under `kicad_cli_created` when that happened.
+  An existing `.kicad_prl` is left as it is.
+- An unknown `preset` name renders without an error.
+
+Every kicad-cli call is now stopped when it passes its time limit or when its
+tool call ends first. Before, a kicad-cli that timed out kept running and could
+write its output after the call had already failed.
+
 ## Unreleased: `open_board_editor` and `close_board_editor` open and close the PCB editor on a board
 
 `launch_kicad_ui` starts the KiCad project manager, where the PCB editor is

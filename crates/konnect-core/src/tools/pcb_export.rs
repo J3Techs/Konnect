@@ -2,7 +2,8 @@
 //! zone refill, and DXF/GenCAD/IPC-2581/ODB++ interchange formats.
 //!
 //! Most operations delegate to `kicad-cli` via the `cli` module. `refill_zones`
-//! and revision-bound Specctra export use the KiCad IPC API.
+//! and revision-bound Specctra export use the KiCad IPC API. `render_board_3d`
+//! is defined in `board_render_3d`.
 
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
@@ -184,6 +185,7 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_export_3d(args, ctx).await }
         ),
+        super::board_render_3d::tool(),
         tool!(
             "export_bom",
             "Generate a Bill of Materials (BOM) CSV from the schematic's component data.",

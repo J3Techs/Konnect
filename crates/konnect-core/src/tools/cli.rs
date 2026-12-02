@@ -390,6 +390,34 @@ pub(crate) fn resolve_cli_executable(configured: &str) -> std::path::PathBuf {
     }
 }
 
+/// kicad-cli did not finish inside its time limit and was stopped.
+///
+/// Carried in the error chain so a caller that offers its own time limit can
+/// tell this from kicad-cli failing — by downcasting, never by matching the
+/// message.
+#[derive(Debug)]
+pub struct CliTimedOut {
+    pub after: Duration,
+}
+
+impl std::fmt::Display for CliTimedOut {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "kicad-cli timed out after {:?}", self.after)
+    }
+}
+
+impl std::error::Error for CliTimedOut {}
+
+impl CliTimedOut {
+    /// The time limit of the first [`CliTimedOut`] in `error`'s chain.
+    pub fn limit_in(error: &anyhow::Error) -> Option<Duration> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Self>())
+            .map(|timed_out| timed_out.after)
+    }
+}
+
 /// What a kicad-cli run wrote. `stderr` is where KiCad states what it could
 /// not do while still exiting 0 — the parity test's "Failed to fetch schematic
 /// netlist" is one such statement — so a caller that must not mistake a silent
@@ -410,7 +438,13 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
 
     let exe = resolve_cli_executable(cli);
     let mut cmd = Command::new(&exe);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A run that passes its time limit, or whose tool call is dropped, is
+        // stopped: it must not go on computing, or write its output after the
+        // call has already answered.
+        .kill_on_drop(true);
 
     #[cfg(test)]
     let child = test_support::spawn_cli(&mut cmd)
@@ -419,10 +453,10 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     let child = crate::child_guard::spawn(&mut cmd)
         .with_context(|| format!("Failed to spawn kicad-cli: {}", cli))?;
 
-    let output = timeout(timeout_dur, child.wait_with_output())
-        .await
-        .with_context(|| format!("kicad-cli timed out after {:?}", timeout_dur))?
-        .with_context(|| "kicad-cli process failed")?;
+    let output = match timeout(timeout_dur, child.wait_with_output()).await {
+        Ok(waited) => waited.with_context(|| "kicad-cli process failed")?,
+        Err(_) => return Err(anyhow::Error::new(CliTimedOut { after: timeout_dur })),
+    };
 
     if !output.stderr.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -646,6 +680,67 @@ pub(crate) mod test_support {
             "fake-kicad-cli",
             "#!/bin/sh\nif [ \"$1\" = \"sch\" ]; then\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--output\" ]; then\n      shift\n      printf '%s' 'PDF-test' > \"$1\"\n      break\n    fi\n    shift\n  done\nfi\nexit 0\n",
             "@echo off\r\nif not \"%1\"==\"sch\" exit /b 0\r\n:loop\r\nif \"%1\"==\"\" goto done\r\nif not \"%1\"==\"--output\" goto next\r\nshift\r\necho PDF-test>\"%1\"\r\ngoto done\r\n:next\r\nshift\r\ngoto loop\r\n:done\r\nexit /b 0\r\n",
+        )
+    }
+
+    /// The first 33 bytes of a PNG: its signature and an IHDR chunk claiming
+    /// `width` x `height`. Enough for a reader of the pixel size; not a
+    /// decodable picture.
+    pub(crate) fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        // 8-bit RGBA, then a checksum nothing here verifies.
+        bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    /// A fake kicad-cli for commands that write one file: it records its
+    /// arguments in `args.txt` beside itself and copies `render.png` (a
+    /// 1200 x 800 [`png_header`]) to its `--output` path.
+    pub(crate) fn output_writing_cli(dir: &Path) -> PathBuf {
+        std::fs::write(dir.join("render.png"), png_header(1200, 800)).unwrap();
+        write_script(
+            dir,
+            "writing-kicad-cli",
+            "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$here/args.txt\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    shift\n    cp \"$here/render.png\" \"$1\"\n    break\n  fi\n  shift\ndone\nexit 0\n",
+            // `shift /1` keeps %0: a plain `shift` would move the first
+            // argument into it and `%~dp0` would stop naming this directory.
+            "@echo off\r\n>\"%~dp0args.txt\" echo %*\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif not \"%~1\"==\"--output\" goto next\r\nshift /1\r\ncopy /y \"%~dp0render.png\" \"%~1\" >nul\r\ngoto done\r\n:next\r\nshift /1\r\ngoto loop\r\n:done\r\nexit /b 0\r\n",
+        )
+    }
+
+    /// What [`output_writing_cli`] was last called with, as one line: the
+    /// arguments separated by single spaces, without the quoting either shell
+    /// adds.
+    pub(crate) fn recorded_args(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("args.txt"))
+            .expect("the fake kicad-cli ran")
+            .replace('"', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A fake kicad-cli that runs for about three seconds: far over a test's
+    /// sub-second time limit, and short because the process the script starts
+    /// outlives the script's own end and a Windows test runtime waits for it.
+    pub(crate) fn slow_cli(dir: &Path) -> PathBuf {
+        write_script(
+            dir,
+            "slow-kicad-cli",
+            "#!/bin/sh\nsleep 3\n",
+            "@ping -n 4 127.0.0.1 >nul\r\n",
+        )
+    }
+
+    /// A fake kicad-cli that prints `message` and exits 1.
+    pub(crate) fn failing_cli(dir: &Path, message: &str) -> PathBuf {
+        write_script(
+            dir,
+            "failing-kicad-cli",
+            &format!("#!/bin/sh\necho '{message}'\nexit 1\n"),
+            &format!("@echo {message}\r\n@exit /b 1\r\n"),
         )
     }
 
@@ -2057,13 +2152,218 @@ pub async fn render_schematic_svg(cli: &str, schematic: &Path, output: &Path) ->
     export_schematic_svg(cli, schematic, output_dir, &SchematicSvgOptions::default()).await
 }
 
-/// KiCAD 10: `pcb render --output <path> --width <w> --height <h> <input>`
+/// `kicad-cli pcb render --side`, as KiCad 10.0.7's `--help` lists them.
+pub const PCB_RENDER_SIDES: &[&str] = &["top", "bottom", "left", "right", "front", "back"];
+/// `kicad-cli pcb render --quality`, as KiCad 10.0.7's `--help` lists them.
+pub const PCB_RENDER_QUALITIES: &[&str] = &["basic", "high", "user", "job_settings"];
+/// `kicad-cli pcb render --background`, as KiCad 10.0.7's `--help` lists them.
+pub const PCB_RENDER_BACKGROUNDS: &[&str] = &["default", "transparent", "opaque"];
+
+/// One light of `pcb render`: `--light-*` takes 'R,G,B' or a single number,
+/// each in 0-1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RenderLight {
+    Level(f64),
+    Rgb([f64; 3]),
+}
+
+impl RenderLight {
+    fn to_cli(self) -> String {
+        match self {
+            Self::Level(level) => level.to_string(),
+            Self::Rgb(rgb) => cli_vector(rgb),
+        }
+    }
+}
+
+/// kicad-cli's 'X,Y,Z' spelling of a vector. Rust prints an `f64` without an
+/// exponent and without a trailing `.0`, which is what kicad-cli parses.
+fn cli_vector(vector: [f64; 3]) -> String {
+    format!("{},{},{}", vector[0], vector[1], vector[2])
+}
+
+/// Every `kicad-cli pcb render` option except the image size and the output
+/// path. Each field left at its default adds nothing to the command line, so
+/// kicad-cli's own default applies.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PcbRenderOptions {
+    /// `--side`: one of [`PCB_RENDER_SIDES`].
+    pub side: Option<String>,
+    /// `--background`: one of [`PCB_RENDER_BACKGROUNDS`].
+    pub background: Option<String>,
+    /// `--quality`: one of [`PCB_RENDER_QUALITIES`].
+    pub quality: Option<String>,
+    /// `--preset`: `follow_pcb_editor`, `follow_plot_settings`, or the name
+    /// of a preset the user saved in KiCad's 3D viewer.
+    pub preset: Option<String>,
+    /// `--use-board-stackup-colors`
+    pub use_board_stackup_colors: bool,
+    /// `--floor`
+    pub floor: bool,
+    /// `--perspective`
+    pub perspective: bool,
+    /// `--zoom`
+    pub zoom: Option<f64>,
+    /// `--pan 'X,Y,Z'`
+    pub pan: Option<[f64; 3]>,
+    /// `--pivot 'X,Y,Z'`, centimetres from the board centre.
+    pub pivot_cm: Option<[f64; 3]>,
+    /// `--rotate 'X,Y,Z'`, degrees.
+    pub rotate_degrees: Option<[f64; 3]>,
+    /// `--light-top`
+    pub light_top: Option<RenderLight>,
+    /// `--light-bottom`
+    pub light_bottom: Option<RenderLight>,
+    /// `--light-side`
+    pub light_side: Option<RenderLight>,
+    /// `--light-camera`
+    pub light_camera: Option<RenderLight>,
+    /// `--light-side-elevation`, whole degrees: kicad-cli 10.0.7 refuses a
+    /// fraction ("Failed to parse '45.5' as decimal integer").
+    pub light_side_elevation_degrees: Option<u32>,
+    /// `--define-var KEY=VALUE`, once per pair, in this order.
+    pub define_vars: Vec<(String, String)>,
+    /// `--variant`
+    pub variant: Option<String>,
+}
+
+/// The options that shape the picture, as they go on the command line: the
+/// size first, then one flag per option that was set. This is also what a
+/// caller is told was passed, so the report and the command cannot differ.
+pub fn pcb_render_view_args(width: u32, height: u32, options: &PcbRenderOptions) -> Vec<String> {
+    let mut args = vec![
+        "--width".to_string(),
+        width.to_string(),
+        "--height".to_string(),
+        height.to_string(),
+    ];
+    let mut valued = |flag: &str, value: Option<String>| {
+        if let Some(value) = value {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+    };
+    valued("--side", options.side.clone());
+    valued("--background", options.background.clone());
+    valued("--quality", options.quality.clone());
+    valued("--preset", options.preset.clone());
+    valued("--zoom", options.zoom.map(|zoom| zoom.to_string()));
+    valued("--pan", options.pan.map(cli_vector));
+    valued("--pivot", options.pivot_cm.map(cli_vector));
+    valued("--rotate", options.rotate_degrees.map(cli_vector));
+    valued("--light-top", options.light_top.map(RenderLight::to_cli));
+    valued(
+        "--light-bottom",
+        options.light_bottom.map(RenderLight::to_cli),
+    );
+    valued("--light-side", options.light_side.map(RenderLight::to_cli));
+    valued(
+        "--light-camera",
+        options.light_camera.map(RenderLight::to_cli),
+    );
+    valued(
+        "--light-side-elevation",
+        options
+            .light_side_elevation_degrees
+            .map(|degrees| degrees.to_string()),
+    );
+    valued("--variant", options.variant.clone());
+    for (key, text) in &options.define_vars {
+        valued("--define-var", Some(format!("{key}={text}")));
+    }
+    for (flag, set) in [
+        (
+            "--use-board-stackup-colors",
+            options.use_board_stackup_colors,
+        ),
+        ("--floor", options.floor),
+        ("--perspective", options.perspective),
+    ] {
+        if set {
+            args.push(flag.to_string());
+        }
+    }
+    args
+}
+
+/// The whole `kicad-cli pcb render` argument list. Split out so a test can pin
+/// what is sent without running kicad-cli.
+fn pcb_render_args(
+    output: &str,
+    width: u32,
+    height: u32,
+    options: &PcbRenderOptions,
+    pcb: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "pcb".to_string(),
+        "render".to_string(),
+        "--output".to_string(),
+        output.to_string(),
+    ];
+    args.extend(pcb_render_view_args(width, height, options));
+    args.push(pcb.to_string());
+    args
+}
+
+/// KiCAD 10: `pcb render --output <path> --width <w> --height <h> [options]
+/// <input>`, written straight to `output` (PNG, or JPEG for a `.jpg`/`.jpeg`
+/// name) and verified to exist and be non-empty.
 ///
 /// `pcb render` is the 3-D renderer and takes **no** `--layers`: passing it
 /// makes kicad-cli exit non-zero with `Unknown argument: --layers`, which is
 /// how this was broken from 1ec5b81 (2026-07-08) through v0.2.0 and v0.2.1 —
 /// every call failed, and nothing tested it. Layer-aware 2-D output is
 /// `pcb export svg`, tracked separately.
+///
+/// A run over `time_limit` is stopped and fails with [`CliTimedOut`].
+pub async fn render_pcb(
+    cli: &str,
+    pcb: &Path,
+    output: &Path,
+    width: u32,
+    height: u32,
+    options: &PcbRenderOptions,
+    time_limit: Duration,
+) -> Result<()> {
+    let args = pcb_render_args(
+        output.to_str().context("render output path is not UTF-8")?,
+        width,
+        height,
+        options,
+        pcb.to_str().context("board path is not UTF-8")?,
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cli(cli, &args, time_limit).await?;
+    verify_nonempty_file(output, "PCB render").await?;
+    Ok(())
+}
+
+/// [`render_pcb`] into a staging directory beside `destination`, published
+/// only once kicad-cli produced a non-empty picture — so a failed or timed-out
+/// render leaves a previous file at `destination` as it was.
+pub async fn render_pcb_to_file(
+    cli: &str,
+    pcb: &Path,
+    destination: &Path,
+    width: u32,
+    height: u32,
+    options: &PcbRenderOptions,
+    time_limit: Duration,
+) -> Result<()> {
+    let staging = export_staging_dir(destination)?;
+    let staged = staging.path().join(
+        destination
+            .file_name()
+            .context("render output has no file name")?,
+    );
+    render_pcb(cli, pcb, &staged, width, height, options, time_limit).await?;
+    publish_verified_file(&staged, destination, "PCB render").await?;
+    Ok(())
+}
+
+/// The plain top view: [`render_pcb`] with every option at kicad-cli's
+/// default.
 pub async fn render_pcb_png(
     cli: &str,
     pcb: &Path,
@@ -2071,21 +2371,386 @@ pub async fn render_pcb_png(
     width: u32,
     height: u32,
 ) -> Result<()> {
-    let width_str = width.to_string();
-    let height_str = height.to_string();
-    let args = vec![
-        "pcb",
-        "render",
-        "--output",
-        output.to_str().unwrap(),
-        "--width",
-        &width_str,
-        "--height",
-        &height_str,
-        pcb.to_str().unwrap(),
-    ];
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
-    Ok(())
+    render_pcb(
+        cli,
+        pcb,
+        output,
+        width,
+        height,
+        &PcbRenderOptions::default(),
+        LONG_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod pcb_render_option_tests {
+    use super::*;
+
+    const BOARD: &str = "/tmp/board.kicad_pcb";
+    const OUTPUT: &str = "/out/board.png";
+
+    fn args(options: &PcbRenderOptions) -> Vec<String> {
+        pcb_render_args(OUTPUT, 1200, 800, options, BOARD)
+    }
+
+    /// The value that follows `flag`, which must appear exactly once.
+    fn value_of<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, argument)| *argument == flag)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(positions.len(), 1, "{flag} in {args:?}");
+        &args[positions[0] + 1]
+    }
+
+    #[test]
+    fn defaults_add_nothing_to_the_plain_top_view() {
+        assert_eq!(
+            args(&PcbRenderOptions::default()),
+            ["pcb", "render", "--output", OUTPUT, "--width", "1200", "--height", "800", BOARD]
+        );
+    }
+
+    #[test]
+    fn each_valued_option_maps_to_the_flag_kicad_cli_help_prints() {
+        let cases: Vec<(PcbRenderOptions, &str, &str)> = vec![
+            (
+                PcbRenderOptions {
+                    side: Some("bottom".into()),
+                    ..Default::default()
+                },
+                "--side",
+                "bottom",
+            ),
+            (
+                PcbRenderOptions {
+                    background: Some("opaque".into()),
+                    ..Default::default()
+                },
+                "--background",
+                "opaque",
+            ),
+            (
+                PcbRenderOptions {
+                    quality: Some("high".into()),
+                    ..Default::default()
+                },
+                "--quality",
+                "high",
+            ),
+            (
+                PcbRenderOptions {
+                    preset: Some("follow_pcb_editor".into()),
+                    ..Default::default()
+                },
+                "--preset",
+                "follow_pcb_editor",
+            ),
+            (
+                PcbRenderOptions {
+                    zoom: Some(1.5),
+                    ..Default::default()
+                },
+                "--zoom",
+                "1.5",
+            ),
+            (
+                PcbRenderOptions {
+                    pan: Some([3.0, 0.0, -0.25]),
+                    ..Default::default()
+                },
+                "--pan",
+                "3,0,-0.25",
+            ),
+            (
+                PcbRenderOptions {
+                    pivot_cm: Some([-10.0, 2.0, 0.0]),
+                    ..Default::default()
+                },
+                "--pivot",
+                "-10,2,0",
+            ),
+            (
+                PcbRenderOptions {
+                    rotate_degrees: Some([-45.0, 0.0, 45.0]),
+                    ..Default::default()
+                },
+                "--rotate",
+                "-45,0,45",
+            ),
+            (
+                PcbRenderOptions {
+                    light_top: Some(RenderLight::Level(0.5)),
+                    ..Default::default()
+                },
+                "--light-top",
+                "0.5",
+            ),
+            (
+                PcbRenderOptions {
+                    light_bottom: Some(RenderLight::Rgb([0.1, 0.2, 0.3])),
+                    ..Default::default()
+                },
+                "--light-bottom",
+                "0.1,0.2,0.3",
+            ),
+            (
+                PcbRenderOptions {
+                    light_side: Some(RenderLight::Level(1.0)),
+                    ..Default::default()
+                },
+                "--light-side",
+                "1",
+            ),
+            (
+                PcbRenderOptions {
+                    light_camera: Some(RenderLight::Rgb([0.0, 0.5, 1.0])),
+                    ..Default::default()
+                },
+                "--light-camera",
+                "0,0.5,1",
+            ),
+            (
+                PcbRenderOptions {
+                    light_side_elevation_degrees: Some(45),
+                    ..Default::default()
+                },
+                "--light-side-elevation",
+                "45",
+            ),
+            (
+                PcbRenderOptions {
+                    variant: Some("Assembly A".into()),
+                    ..Default::default()
+                },
+                "--variant",
+                "Assembly A",
+            ),
+        ];
+        let plain = args(&PcbRenderOptions::default()).len();
+        for (options, flag, expected) in cases {
+            let args = args(&options);
+            assert_eq!(value_of(&args, flag), expected);
+            assert_eq!(args.len(), plain + 2, "{flag} adds only itself: {args:?}");
+            assert_eq!(args.last().map(String::as_str), Some(BOARD));
+        }
+    }
+
+    #[test]
+    fn each_switch_maps_to_its_bare_flag() {
+        let cases = [
+            (
+                PcbRenderOptions {
+                    use_board_stackup_colors: true,
+                    ..Default::default()
+                },
+                "--use-board-stackup-colors",
+            ),
+            (
+                PcbRenderOptions {
+                    floor: true,
+                    ..Default::default()
+                },
+                "--floor",
+            ),
+            (
+                PcbRenderOptions {
+                    perspective: true,
+                    ..Default::default()
+                },
+                "--perspective",
+            ),
+        ];
+        let plain = args(&PcbRenderOptions::default());
+        for (options, flag) in cases {
+            let args = args(&options);
+            assert_eq!(args.iter().filter(|argument| *argument == flag).count(), 1);
+            assert_eq!(args.len(), plain.len() + 1, "{flag} adds only itself");
+            // A switch takes no value: the board must still be the positional.
+            assert_eq!(args.last().map(String::as_str), Some(BOARD));
+        }
+    }
+
+    #[test]
+    fn define_var_is_repeated_once_per_pair_in_order() {
+        let args = args(&PcbRenderOptions {
+            define_vars: vec![("REV".into(), "B2".into()), ("NOTE".into(), "a=b c".into())],
+            ..Default::default()
+        });
+        let pairs: Vec<&str> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, argument)| *argument == "--define-var")
+            .map(|(index, _)| args[index + 1].as_str())
+            .collect();
+        assert_eq!(pairs, ["REV=B2", "NOTE=a=b c"]);
+    }
+
+    #[test]
+    fn the_reported_view_arguments_are_the_ones_on_the_command_line() {
+        let options = PcbRenderOptions {
+            side: Some("front".into()),
+            quality: Some("high".into()),
+            perspective: true,
+            floor: true,
+            rotate_degrees: Some([-30.0, 0.0, 20.5]),
+            ..Default::default()
+        };
+        let view = pcb_render_view_args(1200, 800, &options);
+        assert_eq!(
+            view,
+            [
+                "--width",
+                "1200",
+                "--height",
+                "800",
+                "--side",
+                "front",
+                "--quality",
+                "high",
+                "--rotate",
+                "-30,0,20.5",
+                "--floor",
+                "--perspective"
+            ]
+        );
+        let full = args(&options);
+        assert_eq!(&full[..4], ["pcb", "render", "--output", OUTPUT]);
+        assert_eq!(&full[4..full.len() - 1], view.as_slice());
+    }
+
+    #[test]
+    fn option_lists_are_the_ones_kicad_cli_10_0_7_help_prints() {
+        assert_eq!(
+            PCB_RENDER_SIDES,
+            ["top", "bottom", "left", "right", "front", "back"]
+        );
+        assert_eq!(
+            PCB_RENDER_QUALITIES,
+            ["basic", "high", "user", "job_settings"]
+        );
+        assert_eq!(PCB_RENDER_BACKGROUNDS, ["default", "transparent", "opaque"]);
+    }
+
+    #[tokio::test]
+    async fn a_render_that_writes_nothing_is_not_a_success_and_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = test_support::noop_cli(dir.path());
+        let board = dir.path().join("board.kicad_pcb");
+        let destination = dir.path().join("out").join("board.png");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::write(&destination, "previous-render").unwrap();
+
+        let error = render_pcb_to_file(
+            cli.to_str().unwrap(),
+            &board,
+            &destination,
+            200,
+            150,
+            &PcbRenderOptions::default(),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("kicad-cli wrote no picture");
+
+        assert!(error.to_string().contains("did not create"), "{error:#}");
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "previous-render"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_render_is_published_to_the_named_file_and_nowhere_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = test_support::output_writing_cli(dir.path());
+        let board_dir = dir.path().join("project");
+        std::fs::create_dir_all(&board_dir).unwrap();
+        let board = board_dir.join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let destination = dir.path().join("renders").join("iso.png");
+
+        render_pcb_to_file(
+            cli.to_str().unwrap(),
+            &board,
+            &destination,
+            200,
+            150,
+            &PcbRenderOptions::default(),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("the fake kicad-cli wrote its output");
+
+        assert!(std::fs::read(&destination).unwrap().starts_with(b"\x89PNG"));
+        let beside_board: Vec<_> = std::fs::read_dir(&board_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(beside_board, ["board.kicad_pcb"]);
+        let in_renders: Vec<_> = std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(in_renders, ["iso.png"], "the staging directory is gone");
+    }
+
+    #[tokio::test]
+    async fn a_run_over_its_time_limit_fails_as_a_typed_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = test_support::slow_cli(dir.path());
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let started = std::time::Instant::now();
+
+        let error = render_pcb(
+            cli.to_str().unwrap(),
+            &board,
+            &dir.path().join("board.png"),
+            200,
+            150,
+            &PcbRenderOptions::default(),
+            Duration::from_millis(300),
+        )
+        .await
+        .expect_err("the fake kicad-cli outlives the limit");
+
+        assert_eq!(
+            CliTimedOut::limit_in(&error),
+            Some(Duration::from_millis(300))
+        );
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_kicad_cli_failure_carries_what_kicad_cli_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = test_support::failing_cli(dir.path(), "Invalid rotation format");
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+
+        let error = render_pcb(
+            cli.to_str().unwrap(),
+            &board,
+            &dir.path().join("board.png"),
+            200,
+            150,
+            &PcbRenderOptions::default(),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("the fake kicad-cli exits 1");
+
+        let message = error.to_string();
+        assert!(message.contains("kicad-cli exited with 1"), "{message}");
+        assert!(message.contains("Invalid rotation format"), "{message}");
+        assert_eq!(CliTimedOut::limit_in(&error), None);
+    }
 }
 
 #[cfg(test)]
