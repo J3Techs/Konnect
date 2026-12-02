@@ -11,6 +11,7 @@ pub(crate) mod board_inspect;
 mod board_inspect_tests;
 mod board_lint;
 mod board_render;
+mod board_render_3d;
 mod board_session;
 mod board_source;
 #[cfg(test)]

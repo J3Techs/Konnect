@@ -118,7 +118,8 @@ Konnect/
 │   │           ├── route_plan_tools.rs # plan_tap_vias / plan_trunk: tap vias for named pads, power-trunk planning with run-length regularization
 │   │           ├── route_build.rs    # build_route: a hand-specified route (vertices or parallel_to, anchors, extend_to) checked and written as a plan
 │   │           ├── zone_batch.rs     # add_zones: many zones in one commit and refill, or one atomic file write
-│   │           ├── pcb_export.rs     # 14 tools (Gerber, PDF, 3D, Specctra DSN, DRC, DXF/GenCAD/IPC-2581/ODB++)
+│   │           ├── pcb_export.rs     # 15 tools (Gerber, PDF, 3D, Specctra DSN, DRC, DXF/GenCAD/IPC-2581/ODB++; 1 comes from board_render_3d.rs)
+│   │           ├── board_render_3d.rs # render_board_3d: kicad-cli's 3D renderer with every view, quality and light option, to a file or inline
 │   │           ├── library.rs        # 18 tools (symbol/footprint library management; 1 comes from library_symbol_edit.rs)
 │   │           ├── library_symbol_edit.rs # edit_symbol: in-place pin and body-rectangle edits of a .kicad_sym symbol
 │   │           ├── footprint_graphics.rs # footprint primitive validation, inspection, and atomic edits
@@ -381,7 +382,7 @@ Source: [`crates/konnect-core/src/observability.rs`](crates/konnect-core/src/obs
 
 ## Tool Routing (Starter Kit + On-Demand Loading)
 
-The server does NOT expose all 286 tools (293 total with the 7 meta-tools) in `tools/list` by default — that would cost ~23K tokens of context on every listing. Instead:
+The server does NOT expose all 287 tools (294 total with the 7 meta-tools) in `tools/list` by default — that would cost ~23K tokens of context on every listing. Instead:
 
 - **Startup**: only `STARTER_KIT` toolsets are pre-loaded (see `router/registry.rs::STARTER_KIT`). Currently: `project`, `config`. Combined with the 7 meta-tools, baseline `tools/list` is 21 tools ≈ 2K tokens.
 - **On demand**: the LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose a toolset's tools in subsequent `tools/list` responses. `unload_toolset(name)` prunes them when the task shifts.
@@ -466,12 +467,12 @@ direct handler calls still require checked readers for their domain rules.
 
 ## Current Stats
 
-- **24 toolsets, 286 tools** + 7 meta-tools (4 routing + 2 observability + 1 runtime diagnostic — see `tool-directory.md`)
+- **24 toolsets, 287 tools** + 7 meta-tools (4 routing + 2 observability + 1 runtime diagnostic — see `tool-directory.md`)
 - The standalone Unix executable adds one conditional stdio maintenance meta-tool,
   `reload_server`; it is not registered for an embedded server, HTTP, mixed
   transport, or Windows.
 - Baseline `tools/list`: 21 tools / ~2K tokens (starter kit + meta-tools)
-- Full-catalog `tools/list` (all loaded): 293 tools (286 registered + 7 meta) / ~25K tokens
+- Full-catalog `tools/list` (all loaded): 294 tools (287 registered + 7 meta) / ~25K tokens
 - **0 IPC stubs** (all protobuf methods implemented)
 - **0 unimplemented tools**
 - **Specctra DSN/SES are PCB-editor operations**, not `kicad-cli` commands.

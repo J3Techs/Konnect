@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **24 toolsets** organized into 10 categories
-- **286 registered tools** + **7 always-visible meta-tools** = **293 total**
+- **287 registered tools** + **7 always-visible meta-tools** = **294 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -288,7 +288,7 @@ and Windows servers do not.
 | `place_component_array` | Place multiple copies of a footprint in a grid or line array via KiCAD IPC. Every copy gets the library footprint's rule areas (keepouts); a library zone KiCad's API cannot create exactly as the library defines it refuses the whole array with `plan_blocked`. |
 | `align_components` | Align multiple footprints along a common X or Y axis via KiCAD IPC. |
 | `duplicate_component` | Duplicate an existing footprint at a new position via KiCAD IPC. The copy is built from the footprint's library and gets its rule areas (keepouts); a library zone KiCad's API cannot create exactly as the library defines it refuses the copy with `plan_blocked`. |
-| `get_board_2d_view` | Render the board with kicad-cli and return a base64 PNG. This is the 3-D render viewed from the top, not a layer plot, and takes no layer selection — use `export_svg` for layer-aware output. |
+| `get_board_2d_view` | Render the board with kicad-cli and return a base64 PNG. This is the 3-D render viewed from the top, not a layer plot, and takes no layer selection — use `export_svg` for layer-aware output, and `render_board_3d` (`pcb_export`) for another view, ray-traced quality or a picture written to a file. |
 
 ### `pcb_fields` · 4 tools
 **Purpose:** Inspect and edit footprint fields and their documentation-layer presentation; set field values in bulk on a live or closed board; set placed pads' fabrication properties on a closed board.
@@ -385,9 +385,9 @@ and Windows servers do not.
 
 ---
 
-### `pcb_export` · 14 tools
-**Purpose:** Gerber, PDF, SVG, 3D model, BOM, revision-bound Specctra DSN, pick-and-place, DRC, DXF/GenCAD/IPC-2581/ODB++.
-**Source:** [`crates/konnect-core/src/tools/pcb_export.rs`](crates/konnect-core/src/tools/pcb_export.rs)
+### `pcb_export` · 15 tools
+**Purpose:** Gerber, PDF, SVG, 3D model, 3D render from any view (ray-traced PNG/JPEG), BOM, revision-bound Specctra DSN, pick-and-place, DRC, DXF/GenCAD/IPC-2581/ODB++.
+**Source:** [`crates/konnect-core/src/tools/pcb_export.rs`](crates/konnect-core/src/tools/pcb_export.rs); `render_board_3d` in [`crates/konnect-core/src/tools/board_render_3d.rs`](crates/konnect-core/src/tools/board_render_3d.rs)
 
 | Tool | Description |
 |------|-------------|
@@ -395,6 +395,7 @@ and Windows servers do not.
 | `export_pdf` | Export selected PCB layers to one PDF file using kicad-cli, optionally in black and white. |
 | `export_svg` | Export selected PCB layers to one SVG file using kicad-cli, optionally in black and white. |
 | `export_3d` | Export the PCB as a 3D model using kicad-cli, with explicit control over unspecified footprint models. |
+| `render_board_3d` | Render the saved board in 3D with `kicad-cli pcb render` from any view: `side` or a free `rotate_degrees`, `perspective`, `zoom`, `pan`, `pivot_cm`; `quality` (`basic`, `high` for the full ray-tracing effects, `user`, `job_settings`), `floor`, `background`, `preset`, `use_board_stackup_colors`, the four lights and the side-light elevation, `define_vars` and `variant`. Writes a PNG or JPEG to `output` (up to 8192 px a side) and answers with the path, the pixel size read back from the file and the options passed to kicad-cli; without `output` the picture is rendered in a temporary directory and returned inline (up to 4000 px a side). `timeout_seconds` (default 1800) bounds kicad-cli; a timeout or a kicad-cli error is a tool error carrying kicad-cli's message. |
 | `export_bom` | Generate KiCad 10's CSV Bill of Materials from schematic fields. |
 | `export_netlist` | Export the PCB netlist in KiCAD or IPC-D-356 format. |
 | `export_specctra_dsn` | Export a deterministic, revision-bound Specctra DSN plus reverse manifest from a supported live KiCad board. The Rust exporter is the default. On KiCad 10, explicitly set `native_bridge_mode` to `prefer` or `require` for the optional authenticated ActionPlugin native exporter. Preserves locked straight tracks and through vias as fixed wiring; refuses unlocked routing, arcs, unsupported geometry, or incomplete rules. |

@@ -203,6 +203,7 @@ mod tests {
                         "copy_routing_pattern/properties/net_map" |
                         "run_closed_board_edit/properties/arguments" |
                         "apply_template/properties/net_mappings" |
+                        "render_board_3d/properties/define_vars" |
                         "route_native_region/properties/class_layers" |
                         "start_native_route_job/properties/class_layers" |
                         "set_footprint_field_values/properties/edits/items/properties/fields" |
